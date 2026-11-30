@@ -569,14 +569,12 @@ async function upcomingRenewals(body) {
   }
   const whereSql = `WHERE ${where.join(" AND ")}`;
 
-  const hasAppCancel = await appCancelColumns();
   const [[{ total }]] = await pool.query(`SELECT COUNT(*) AS total FROM referral_subscriptions rs ${whereSql}`, params);
   const [rows] = await pool.query(
     `
       SELECT
         rs.id, rs.stripe_subscription_id, rs.purchaser_email, rs.purchaser_name, rs.profile_id,
         rs.attributed_partner_code, rs.qr_id,
-        ${hasAppCancel ? "rs.cancel_reason, rs.cancel_note," : "NULL AS cancel_reason, NULL AS cancel_note,"}
         rs.status AS subscription_status, rs.current_period_start, rs.current_period_end, rs.canceled_at,
         rs.currency, rs.unit_amount_minor, rs.created_at AS purchased_at
       FROM referral_subscriptions rs
@@ -801,28 +799,6 @@ const CANCEL_STATES = ["scheduled", "ended"];
 const SCHEDULED_SQL =
   "(rs.status IN ('active', 'trialing', 'past_due') AND rs.current_period_end > UTC_TIMESTAMP())";
 
-// The mobile app writes referral_subscriptions.cancel_reason / cancel_note when
-// a member cancels in the app. Older databases may not have these columns yet,
-// so look once and leave them out when missing.
-let appCancelColumnsPromise = null;
-function appCancelColumns() {
-  if (!appCancelColumnsPromise) {
-    appCancelColumnsPromise = pool
-      .query(
-        `SELECT COLUMN_NAME AS name FROM information_schema.columns
-         WHERE table_schema = DATABASE() AND table_name = 'referral_subscriptions'
-           AND COLUMN_NAME IN ('cancel_reason', 'cancel_note')`
-      )
-      .then(([cols]) => cols.length === 2)
-      .catch((err) => {
-        appCancelColumnsPromise = null; // try again next time
-        console.warn("CANCEL_COLUMNS_CHECK_FAILED:", { code: err?.code, message: err?.message });
-        return false;
-      });
-  }
-  return appCancelColumnsPromise;
-}
-
 async function cancellations(body) {
   const { page, limit, offset } = parsePaging(body);
   const search = parseSearch(body);
@@ -997,22 +973,6 @@ async function cancellations(body) {
           : null,
         // From Stripe; null when the lookup failed.
         cancellation: s ? { reason: s.reason, feedback: s.feedback, comment: s.comment } : null,
-        // Reason / note the member typed when cancelling in the mobile app
-        // (both null = not cancelled from the app).
-        app_cancel:
-          r.cancel_reason || r.cancel_note
-            ? { reason: r.cancel_reason || null, note: r.cancel_note || null }
-            : null,
-        // app = cancelled in the mobile app; stripe = cancelled in Stripe with
-        // no app reason; automatic = Stripe ended it (payment failed/disputed).
-        cancel_source:
-          r.cancel_reason || r.cancel_note
-            ? "app"
-            : s?.reason === "payment_failed" || s?.reason === "payment_disputed"
-              ? "automatic"
-              : s?.reason
-                ? "stripe"
-                : null,
         subscription_status: deriveSubscriptionStatus(r, now),
         stripe_status: r.subscription_status || null,
         current_period_start: toIso(r.current_period_start),
