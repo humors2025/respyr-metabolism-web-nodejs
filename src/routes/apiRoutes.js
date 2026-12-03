@@ -120,6 +120,12 @@ const {
 } = require("../controllers/dietitian/api/web/get_macro_summary_by_date");
 
 const {
+  get_macro_overrides,
+  save_macro_override,
+  remove_macro_override,
+} = require("../controllers/dietitian/api/web/macro-overrides");
+
+const {
   habitsTrackingUsersChoice,
 } = require("../controllers/dietitian/api/web/habits-tracking-users-choice1");
 
@@ -320,6 +326,7 @@ const { listFacilities } = require("../controllers/dietitian/api/web/list-facili
 const { updateFacility } = require("../controllers/dietitian/api/web/update-facility");
 const { facilityEditLogs } = require("../controllers/dietitian/api/web/facility-edit-logs");
 const { supportContact } = require("../controllers/dietitian/api/web/support-contact");
+const renewal = require("../controllers/renewal/renewal");
 const { supportContactRateLimiter, supportContactIpRateLimiter } = require("../middlewares/supportContactRateLimiter");
 
 const {
@@ -791,6 +798,26 @@ router.post(
   get_macro_summary_by_date
 );
 
+// Hand-edited macros (Macros Analysis tab) — used by the diet-plan worker feed
+// while their date range covers the plan week. See services/macroOverrides.js.
+router.post(
+  "/dietitian/api/web/get_macro_overrides",
+  authMiddleware,
+  get_macro_overrides
+);
+
+router.post(
+  "/dietitian/api/web/save_macro_override",
+  authMiddleware,
+  save_macro_override
+);
+
+router.post(
+  "/dietitian/api/web/remove_macro_override",
+  authMiddleware,
+  remove_macro_override
+);
+
 
 router.post(
   "/dietitian/api/web/habits-tracking-users-choice1",
@@ -1131,6 +1158,11 @@ router.post("/dietitian/api/web/order-page-context", referralOps.orderPageContex
 router.post("/dietitian/api/web/order-session-status", referralOps.orderSessionStatus);
 // Public: rysflo.com/help "Still need help?" form → team inbox (no JWT).
 router.post("/dietitian/api/web/support-contact", supportContactIpRateLimiter, supportContactRateLimiter, supportContact);
+// App "Renew plan" button → rysflo.com/renewal. /v1 is stripped in index.js, so
+// these answer at /v1/renewal/link and /v1/renewal/session. The link route checks
+// the APP's login JWT itself (APP_JWT_* env), not the dashboard authMiddleware.
+router.post("/renewal/link", renewal.createRenewalLink);
+router.post("/renewal/session", renewal.getRenewalSession);
 // … and authenticated operations.
 router.post("/dietitian/api/web/referred-members", authMiddleware, referralOps.referredMembers);
 router.post("/dietitian/api/web/resend-purchase-code", authMiddleware, referralOps.resendPurchaseCode);

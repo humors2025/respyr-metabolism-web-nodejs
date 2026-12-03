@@ -46,6 +46,7 @@ const { PLAN_CODE } = require("../../../../config/stripe");
 const { _helpers: H } = require("./admin-invite-trainer");
 const { FIRST_PAYMENT_COLUMNS, firstPaymentAmounts } = require("../../../../services/firstPaymentAmount");
 const { realSubscriptionSql } = require("../../../../services/excludedSubscriptions");
+const { cameBackSql, isComebackSql, cameBackLaterSql, rejoinedAtSql, renewalPaymentSql } = require("../../../../services/rejoinedMembers");
 
 const YMD = /^\d{4}-\d{2}-\d{2}$/;
 const PERIODS = new Set(["week", "month", "year"]);
@@ -59,6 +60,9 @@ const SUB_STATUS_LABEL = { canceled: "cancelled", incomplete_expired: "expired" 
 
 const minorToMajor = (v) => (v == null ? null : Math.round(Number(v)) / 100);
 const pad = (n) => String(n).padStart(2, "0");
+
+// Members who cancel, let the plan end and buy again count as renewing
+// ("Re-joined Again"): see services/rejoinedMembers.js.
 
 function fmtUtc(ms) {
   const d = new Date(ms);
@@ -144,6 +148,14 @@ async function loadPurchases(p) {
       FROM referral_subscriptions rs
       WHERE rs.created_at >= ? AND rs.created_at < ?
         AND ${realSubscriptionSql("rs.stripe_subscription_id")}
+        -- An app renewal is a new subscription for an ended plan: counted
+        -- as a renewal (payment_transactions), never as a new sale.
+        AND NOT EXISTS (
+          SELECT 1 FROM referral_subscriptions od
+          WHERE od.renewal_session_id = rs.stripe_checkout_session_id
+        )
+        -- A member coming back after a cancelled, finished plan is a renewal.
+        AND NOT ${isComebackSql("rs")}
       ORDER BY rs.created_at DESC, rs.id DESC
     `,
     [p.startUtc, p.endUtc]
@@ -576,7 +588,7 @@ async function renewalsAndRetention(p, scope, currency, counted, firstPaymentNet
                rs.attributed_partner_code, rs.attributed_user_id, rs.facility_id
         FROM payment_transactions pt
         JOIN referral_subscriptions rs ON rs.stripe_subscription_id = pt.stripe_subscription_id
-        WHERE pt.billing_reason = 'subscription_cycle'
+        WHERE ${renewalPaymentSql("pt", "rs")}
           AND pt.status IN ${PAID_INVOICE}
           AND COALESCE(pt.paid_at, pt.created_at) >= ? AND COALESCE(pt.paid_at, pt.created_at) < ?
           AND ${realSubscriptionSql("rs.stripe_subscription_id")}
@@ -594,6 +606,11 @@ async function renewalsAndRetention(p, scope, currency, counted, firstPaymentNet
                    AND n.billing_reason = 'subscription_cycle'
                    AND n.status IN ${PAID_INVOICE}
                    AND n.period_start >= DATE_SUB(pt.period_end, INTERVAL 1 DAY)
+               ) OR EXISTS (
+                 -- came back later on a new plan after cancelling
+                 SELECT 1 FROM referral_subscriptions nw
+                 WHERE ${cameBackSql("rs", "nw")}
+                   AND nw.created_at >= DATE_SUB(pt.period_end, INTERVAL 1 DAY)
                ) AS renewed
         FROM payment_transactions pt
         JOIN referral_subscriptions rs ON rs.stripe_subscription_id = pt.stripe_subscription_id
@@ -655,10 +672,12 @@ async function renewalsAndRetention(p, scope, currency, counted, firstPaymentNet
   // Every paid membership ever sold in scope.
   const [memberRows] = await pool.query(
     `
-      SELECT status, canceled_at, attributed_partner_code, attributed_user_id, facility_id
-      FROM referral_subscriptions
-      WHERE ${realSubscriptionSql()}
-        AND status NOT IN ('incomplete', 'incomplete_expired')
+      SELECT rs.status, rs.canceled_at, rs.attributed_partner_code, rs.attributed_user_id, rs.facility_id
+      FROM referral_subscriptions rs
+      WHERE ${realSubscriptionSql("rs.stripe_subscription_id")}
+        AND rs.status NOT IN ('incomplete', 'incomplete_expired')
+        -- a member who came back is counted once, on the newer plan
+        AND NOT ${cameBackLaterSql("rs")}
     `
   );
   const members = { total: 0, active: 0, cancellation_scheduled: 0, at_risk: 0, ended: 0 };
@@ -675,7 +694,8 @@ async function renewalsAndRetention(p, scope, currency, counted, firstPaymentNet
       SELECT rs.id, rs.purchaser_name, rs.purchaser_email, rs.profile_id,
              rs.attributed_partner_code, rs.attributed_user_id, rs.facility_id,
              rs.canceled_at, rs.current_period_end, rs.created_at,
-             (rs.status IN ('active', 'trialing', 'past_due') AND rs.current_period_end > UTC_TIMESTAMP()) AS still_active
+             (rs.status IN ('active', 'trialing', 'past_due') AND rs.current_period_end > UTC_TIMESTAMP()) AS still_active,
+             ${rejoinedAtSql("rs")} AS rejoined_at
       FROM referral_subscriptions rs
       WHERE rs.canceled_at >= ? AND rs.canceled_at < ?
         AND ${realSubscriptionSql("rs.stripe_subscription_id")}
@@ -684,11 +704,25 @@ async function renewalsAndRetention(p, scope, currency, counted, firstPaymentNet
     `,
     [p.startUtc, p.endUtc]
   );
-  const cancelled = cancelRows.filter(inScope);
+  // "Re-joined Again": members who bought a new plan afterwards are counted
+  // under renewals, not here; they are listed apart in `rejoined`.
+  const cancelledInScope = cancelRows.filter(inScope);
+  const cancelled = cancelledInScope.filter((r) => !r.rejoined_at);
+  const rejoined = cancelledInScope.filter((r) => r.rejoined_at);
   const cancelScheduled = cancelled.filter((r) => Number(r.still_active)).length;
   const CANCEL_LIST_MAX = 50;
   const cancellations = {
     total: cancelled.length,
+    came_back: rejoined.length,
+    rejoined: rejoined.slice(0, 50).map((r) => ({
+      id: Number(r.id),
+      name: r.purchaser_name || null,
+      email: r.purchaser_email || null,
+      profile_id: r.profile_id || null,
+      canceled_at: toIso(r.canceled_at),
+      access_ends: toIso(r.current_period_end),
+      rejoined_at: toIso(r.rejoined_at),
+    })),
     scheduled: cancelScheduled,
     ended: cancelled.length - cancelScheduled,
     list_limit: CANCEL_LIST_MAX,
@@ -901,7 +935,7 @@ async function monthly(body) {
                rs.attributed_partner_code, rs.attributed_user_id, rs.facility_id
         FROM payment_transactions pt
         JOIN referral_subscriptions rs ON rs.stripe_subscription_id = pt.stripe_subscription_id
-        WHERE pt.billing_reason = 'subscription_cycle'
+        WHERE ${renewalPaymentSql("pt", "rs")}
           AND pt.status IN ${PAID_INVOICE}
           AND ${realSubscriptionSql("rs.stripe_subscription_id")}
       `
@@ -1017,7 +1051,7 @@ async function engagement(p, body) {
                  rs.attributed_user_id, rs.facility_id, rs.status, rs.canceled_at, rs.created_at
           FROM payment_transactions pt
           JOIN referral_subscriptions rs ON rs.stripe_subscription_id = pt.stripe_subscription_id
-          WHERE pt.billing_reason = 'subscription_cycle'
+          WHERE ${renewalPaymentSql("pt", "rs")}
             AND pt.status IN ${PAID_INVOICE}
             AND COALESCE(pt.paid_at, pt.created_at) >= ? AND COALESCE(pt.paid_at, pt.created_at) < ?
             AND ${realSubscriptionSql("rs.stripe_subscription_id")}
