@@ -338,6 +338,8 @@ const {
 const { superAdminSalesAnalytics } = require("../controllers/dietitian/api/web/super-admin-sales-analytics");
 const { superAdminOrders } = require("../controllers/dietitian/api/web/super-admin-orders");
 const { superAdminReadingTracker } = require("../controllers/dietitian/api/web/super-admin-reading-tracker");
+const { superAdminDietPlanLog } = require("../controllers/dietitian/api/web/super-admin-diet-plan-log");
+const { reportWeeklyPlanFailure } = require("../controllers/dietitian/api/web/report_weekly_plan_failure");
 const { facilityAdminPayments } = require("../controllers/dietitian/api/web/facility-admin-payments");
 const { superAdminTestCodes } = require("../controllers/dietitian/api/web/super-admin-test-codes");
 const { cancelOrderSubscription } = require("../controllers/dietitian/api/web/cancel-order-subscription");
@@ -1140,6 +1142,8 @@ router.post("/dietitian/api/web/commission-overview", authMiddleware, commission
 router.post("/dietitian/api/web/super-admin-sales-analytics", authMiddleware, superAdminSalesAnalytics);
 router.post("/dietitian/api/web/super-admin-orders", authMiddleware, superAdminOrders);
 router.post("/dietitian/api/web/super-admin-reading-tracker", authMiddleware, superAdminReadingTracker);
+// Super Admin › Client › Diet plan log: who got a weekly plan, who did not and why.
+router.post("/dietitian/api/web/super-admin-diet-plan-log", authMiddleware, superAdminDietPlanLog);
 router.post("/dietitian/api/web/facility-admin-payments", authMiddleware, facilityAdminPayments);
 // Test codes are free memberships: locked behind their own Google Authenticator unlock.
 router.post("/dietitian/api/web/super-admin-test-codes", authMiddleware, requireTestCodesUnlock, superAdminTestCodes);
@@ -1365,6 +1369,16 @@ router.get(
   serviceApiRateLimiter,
   serviceAuthMiddleware,
   fetchSingleClientWorkerJobTest
+);
+
+// The meal-plan generator reports why it could not make a plan (one client, or
+// the whole run). Written to app_auth_logs; read by the Diet plan log and the
+// after-run "diet-plan-check" email. Same service-key auth as the routes above.
+router.post(
+  "/dietitian/api/web/report_weekly_plan_failure",
+  serviceApiRateLimiter,
+  serviceAuthMiddleware,
+  reportWeeklyPlanFailure
 );
 
 
