@@ -50,6 +50,9 @@ const GENERATOR_FAILED = "weekly_plan_generator_failed";
 // A day counts as a run day when any of these appear (a run whose feed call
 // failed leaves no "exported" row, but it still ran).
 const RUN_EVENTS = [FEED_EXPORTED, FEED_ERROR, FEED_DENIED, SERVICE_AUTH_DENIED, GENERATOR_FAILED];
+// Per-client save failures: not a run day on their own, but an error for the run.
+const SAVE_FAIL_EVENTS = [PLAN_STORE_DENIED, PLAN_STORE_REJECTED, PLAN_STORE_ERROR];
+const LIST_EVENTS = [...RUN_EVENTS, ...SAVE_FAIL_EVENTS];
 const ALL_EVENTS = [
   ...RUN_EVENTS,
   PLAN_STORED,
@@ -226,13 +229,20 @@ async function listRuns({ days = 84, db = pool } = {}) {
        FROM app_auth_logs
       WHERE role = 'service'
         AND created_at >= ?
-        AND event_type IN (${RUN_EVENTS.map(() => "?").join(", ")})
+        AND event_type IN (${LIST_EVENTS.map(() => "?").join(", ")})
       ORDER BY created_at ASC`,
-    [`${fromDb} 00:00:00`, ...RUN_EVENTS]
+    [`${fromDb} 00:00:00`, ...LIST_EVENTS]
   );
 
   const byDay = new Map();
+  // Refused / failed plan saves. They never start a run day of their own; they
+  // only mark the run they belong to (see save_failures below).
+  const saveFails = [];
   for (const r of rows) {
+    if (SAVE_FAIL_EVENTS.includes(r.event_type)) {
+      saveFails.push(r.at_db);
+      continue;
+    }
     let day = byDay.get(r.run_day);
     if (!day) {
       day = { run_date: r.run_day, first_db: r.at_db, feed_calls: 0, clients_sent: 0, problems: 0 };
@@ -249,9 +259,11 @@ async function listRuns({ days = 84, db = pool } = {}) {
 
   const runs = [...byDay.values()].map((d) => {
     const week = planWeekFor(dbToUtcMs(d.first_db, offsetSec));
+    const windowEnd = shiftDb(d.first_db, RUN_WINDOW_HOURS);
     return {
       run_date: d.run_date,
       started_at: dbToIso(d.first_db, offsetSec),
+      save_failures: saveFails.filter((at) => at >= d.first_db && at < windowEnd).length,
       week_start_date: week.week_start_date,
       week_end_date: week.week_end_date,
       feed_calls: d.feed_calls,
@@ -294,12 +306,22 @@ async function listRuns({ days = 84, db = pool } = {}) {
     for (const r of runs) r.plans_saved = byWeek.get(r.week_start_date) || 0;
   }
 
+  // A run still inside its first PENDING_GRACE_HOURS with fewer plans than
+  // clients and no reported problem is "running", not failed: the generator
+  // saves plans one by one over a few hours (same rule as buildRunReport).
+  const nowMs = dbToUtcMs(nowDb, offsetSec);
+  const inGrace = (r) => {
+    const startMs = r.started_at ? Date.parse(r.started_at) : NaN;
+    return Number.isFinite(startMs) && nowMs - startMs < PENDING_GRACE_HOURS * 3600 * 1000;
+  };
+
   for (const r of runs) {
     if (r.no_run) r.status = "no_run";
+    else if (r.feed_calls > 0 && r.problems === 0 && !r.save_failures && r.plans_saved < r.clients_sent && inGrace(r)) r.status = "running";
     else if (r.clients_sent === 0 && r.feed_calls > 0 && r.problems === 0) r.status = "empty";
     else if (r.feed_calls === 0) r.status = "failed";
     else if (r.plans_saved === 0) r.status = "failed";
-    else if (r.plans_saved < r.clients_sent || r.problems > 0) r.status = "partial";
+    else if (r.plans_saved < r.clients_sent || r.problems > 0 || r.save_failures > 0) r.status = "partial";
     else r.status = "ok";
   }
 
